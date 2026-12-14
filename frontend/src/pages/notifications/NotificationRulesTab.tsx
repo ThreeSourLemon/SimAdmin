@@ -35,6 +35,7 @@ import type {
   NotificationConfig,
   NotificationEventType,
   NotificationRule,
+  SmsReplacement,
 } from '../../api/current'
 import {
   DEFAULT_TITLE_TEMPLATES,
@@ -91,6 +92,7 @@ type NotificationRulesTabProps = {
   onAddRule: () => void
   onDeleteRule: (id: string) => void
   onPatchRule: (id: string, patch: Partial<NotificationRule>) => void
+  onPatchSmsReplacements: (replacements: SmsReplacement[]) => void
   onSave: () => void
   renderRuleExtension?: (rule: NotificationRule) => ReactNode
 }
@@ -103,6 +105,7 @@ export default function NotificationRulesTab({
   onAddRule,
   onDeleteRule,
   onPatchRule,
+  onPatchSmsReplacements,
   onSave,
   renderRuleExtension,
 }: NotificationRulesTabProps) {
@@ -356,6 +359,67 @@ export default function NotificationRulesTab({
             </Box>
 
             <Box sx={{ flex: 1, minWidth: 0, px: 2, pb: 2, overflow: 'auto' }}>
+              {selectedEventType === 'sms' && (
+                <Paper variant="outlined" sx={{ p: 2, mb: 1.5, borderRadius: 1 }}>
+                  <Box display="flex" alignItems="center" gap={1} mb={1}>
+                    <Typography variant="subtitle2">短信内容隐私替换</Typography>
+                    <Box flexGrow={1} />
+                    <Button
+                      size="small"
+                      startIcon={<Add />}
+                      onClick={() => onPatchSmsReplacements([
+                        ...config.sms_replacements,
+                        { pattern: '', replacement: '' },
+                      ])}
+                    >
+                      添加规则
+                    </Button>
+                  </Box>
+                  <Alert severity="info" sx={{ mb: config.sms_replacements.length ? 1.5 : 0 }}>
+                    按顺序仅替换转发短信的内容，不影响短信记录、规则匹配和其他通知类型。替换文本支持捕获组，例如 $1。
+                  </Alert>
+                  {config.sms_replacements.map((replacement, index) => (
+                    <Box
+                      key={`sms-replacement-${index}`}
+                      display="grid"
+                      gridTemplateColumns={{ xs: '1fr', sm: 'minmax(0, 1fr) minmax(0, 1fr) auto' }}
+                      gap={1}
+                      alignItems="center"
+                      mb={index === config.sms_replacements.length - 1 ? 0 : 1}
+                    >
+                      <TextField
+                        size="small"
+                        label="正则表达式"
+                        placeholder="例如：卡号：([0-9]{4})[0-9]{4}"
+                        value={replacement.pattern}
+                        onChange={(event: ChangeEvent<HTMLInputElement>) => {
+                          const next = [...config.sms_replacements]
+                          next[index] = { ...replacement, pattern: event.target.value }
+                          onPatchSmsReplacements(next)
+                        }}
+                      />
+                      <TextField
+                        size="small"
+                        label="替换为"
+                        placeholder="例如：********"
+                        value={replacement.replacement}
+                        onChange={(event: ChangeEvent<HTMLInputElement>) => {
+                          const next = [...config.sms_replacements]
+                          next[index] = { ...replacement, replacement: event.target.value }
+                          onPatchSmsReplacements(next)
+                        }}
+                      />
+                      <IconButton
+                        aria-label={`删除第 ${index + 1} 条短信隐私替换规则`}
+                        color="error"
+                        onClick={() => onPatchSmsReplacements(config.sms_replacements.filter((_, itemIndex) => itemIndex !== index))}
+                      >
+                        <DeleteOutline />
+                      </IconButton>
+                    </Box>
+                  ))}
+                </Paper>
+              )}
               {rulesForType.map((rule) => (
                 <Accordion
                   key={rule.id}

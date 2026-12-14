@@ -2,8 +2,8 @@ use crate::config::{
     BarkConfig, ConfigManager, DingtalkAppConfig, DingtalkRobotConfig, EmailConfig,
     FeishuRobotConfig, LegacyNotificationConfig, MatcherOperator, MessageChannelConfig,
     NotificationChannel, NotificationChannelInstance, NotificationConfig, NotificationEventType,
-    NotificationRule, PushPlusConfig, QuietHoursSchedule, ServerChan3Config, TelegramConfig,
-    WebhookConfig, WecomAppConfig, WecomRobotConfig,
+    NotificationRule, PushPlusConfig, QuietHoursSchedule, ServerChan3Config, SmsReplacement,
+    TelegramConfig, WebhookConfig, WecomAppConfig, WecomRobotConfig,
 };
 use crate::db::{
     CallRecord, Database, NewNotificationLog, NewNotificationQueueItem, NotificationQueueEntry,
@@ -14,13 +14,14 @@ use crate::models::{DdnsEvent, VersionUpdateEvent};
 use crate::modem_manager::get_sim_info_data_with_cache;
 use crate::system_event::SystemEvent;
 use crate::verification_code::extract_verification_code;
-use simadmin_sms_core::clean_empty_verification_code_template;
-use simadmin_sms_core::template::clean_inline_verification_code_placeholder;
 use chrono::{
     DateTime, Datelike, Duration as ChronoDuration, FixedOffset, NaiveDateTime, Timelike, Utc,
 };
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use simadmin_sms_core::clean_empty_verification_code_template;
+use simadmin_sms_core::template::clean_inline_verification_code_placeholder;
 use std::sync::Arc;
 use tracing::warn;
 use zbus::Connection;
@@ -240,16 +241,20 @@ impl NotificationEvent<'_> {
         }
     }
 
-    fn render(&self, template: &str) -> String {
+    fn render_with_sms_content(&self, template: &str, sms_content: Option<&str>) -> String {
         let template = if template.trim().is_empty() {
             crate::config::default_rule_template(self.event_type())
         } else {
             template.to_string()
         };
         match self {
-            NotificationEvent::Sms { message, context } => {
-                render_sms_template(&template, message, context, false)
-            }
+            NotificationEvent::Sms { message, context } => render_sms_template_with_content(
+                &template,
+                message,
+                context,
+                false,
+                sms_content.unwrap_or(&message.content),
+            ),
             NotificationEvent::Ddns(event, context) => {
                 render_ddns_template(&template, event, context, false)
             }
@@ -270,11 +275,19 @@ impl NotificationEvent<'_> {
 
     /// Render a JSON template with all variable values properly JSON-escaped.
     /// Used for custom_body rendering where the output must be valid JSON.
-    fn render_json_safe(&self, template: &str) -> String {
+    fn render_json_safe_with_sms_content(
+        &self,
+        template: &str,
+        sms_content: Option<&str>,
+    ) -> String {
         match self {
-            NotificationEvent::Sms { message, context } => {
-                render_sms_template(template, message, context, true)
-            }
+            NotificationEvent::Sms { message, context } => render_sms_template_with_content(
+                template,
+                message,
+                context,
+                true,
+                sms_content.unwrap_or(&message.content),
+            ),
             NotificationEvent::Ddns(event, context) => {
                 render_ddns_template(template, event, context, true)
             }
@@ -294,11 +307,20 @@ impl NotificationEvent<'_> {
     }
 
     fn render_title(&self, title_template: &str) -> String {
+        self.render_title_with_sms_content(title_template, None)
+    }
+
+    fn render_title_with_sms_content(
+        &self,
+        title_template: &str,
+        sms_content: Option<&str>,
+    ) -> String {
         let use_default = title_template.trim().is_empty();
         let default_template = crate::config::default_rule_title_template(self.event_type());
         if let NotificationEvent::Sms { message, .. } = self {
+            let content = sms_content.unwrap_or(&message.content);
             if (use_default || title_template.trim() == default_template)
-                && extract_verification_code(&message.content).is_none()
+                && extract_verification_code(content).is_none()
             {
                 return message.phone_number.clone();
             }
@@ -309,7 +331,7 @@ impl NotificationEvent<'_> {
         } else {
             title_template.to_string()
         };
-        let title = self.render(&template);
+        let title = self.render_with_sms_content(&template, sms_content);
         if title.trim().is_empty() {
             self.title()
         } else {
@@ -773,10 +795,33 @@ impl NotificationSender {
                 continue;
             }
 
-            let text = event.render(&rule.template);
+            let sms_content = match event {
+                NotificationEvent::Sms { message, .. } => {
+                    match apply_sms_replacements(&message.content, &config.sms_replacements) {
+                        Ok(content) => Some(content),
+                        Err(error) => {
+                            result.attempted = true;
+                            result.has_failures = true;
+                            result.errors.push(error.clone());
+                            self.record_notification_log(
+                                event.event_type(),
+                                "failed",
+                                &summary,
+                                Some(rule),
+                                None,
+                                &error,
+                            );
+                            continue;
+                        }
+                    }
+                }
+                _ => None,
+            };
+            let sms_content = sms_content.as_deref();
+            let text = event.render_with_sms_content(&rule.template, sms_content);
             let use_custom_body = !rule.custom_body.trim().is_empty();
             let custom_body_rendered = if use_custom_body {
-                event.render_json_safe(&rule.custom_body)
+                event.render_json_safe_with_sms_content(&rule.custom_body, sms_content)
             } else {
                 String::new()
             };
@@ -839,7 +884,7 @@ impl NotificationSender {
                     continue;
                 }
 
-                let title = event.render_title(&rule.title_template);
+                let title = event.render_title_with_sms_content(&rule.title_template, sms_content);
                 // Branch: custom_body mode vs plain text mode
                 let send_body = if use_custom_body {
                     &custom_body_rendered
@@ -2786,19 +2831,20 @@ fn render_sms_json_value(
     value: &mut Value,
     message: &SmsMessage,
     context: &NotificationTemplateContext,
+    sms_content: &str,
 ) {
     match value {
         Value::String(text) => {
-            *text = render_sms_template(text, message, context, false);
+            *text = render_sms_template_with_content(text, message, context, false, sms_content);
         }
         Value::Array(items) => {
             for item in items {
-                render_sms_json_value(item, message, context);
+                render_sms_json_value(item, message, context, sms_content);
             }
         }
         Value::Object(map) => {
             for item in map.values_mut() {
-                render_sms_json_value(item, message, context);
+                render_sms_json_value(item, message, context, sms_content);
             }
         }
         _ => {}
@@ -2811,9 +2857,19 @@ fn render_sms_template(
     context: &NotificationTemplateContext,
     escape_json: bool,
 ) -> String {
+    render_sms_template_with_content(template, message, context, escape_json, &message.content)
+}
+
+fn render_sms_template_with_content(
+    template: &str,
+    message: &SmsMessage,
+    context: &NotificationTemplateContext,
+    escape_json: bool,
+    sms_content: &str,
+) -> String {
     if escape_json {
         if let Ok(mut json_value) = serde_json::from_str::<Value>(template) {
-            render_sms_json_value(&mut json_value, message, context);
+            render_sms_json_value(&mut json_value, message, context, sms_content);
             if let Ok(serialized) = serde_json::to_string(&json_value) {
                 return serialized;
             }
@@ -2821,9 +2877,9 @@ fn render_sms_template(
     }
 
     let content = if escape_json {
-        escape_json_string(&message.content)
+        escape_json_string(sms_content)
     } else {
-        message.content.clone()
+        sms_content.to_string()
     };
     let own_number = if escape_json {
         escape_json_string(&context.own_number)
@@ -2836,7 +2892,7 @@ fn render_sms_template(
         context.carrier.clone()
     };
     let timestamp = render_time_value(&message.timestamp, escape_json);
-    let verification_code = extract_verification_code(&message.content).unwrap_or_default();
+    let verification_code = extract_verification_code(sms_content).unwrap_or_default();
 
     let template_to_use = if verification_code.is_empty() {
         if escape_json {
@@ -2875,6 +2931,29 @@ fn render_sms_template(
         .replace("{{operator}}", &carrier)
         .replace("{{运营商}}", &carrier);
     replace_own_number(rendered, &own_number)
+}
+
+fn apply_sms_replacements(
+    content: &str,
+    replacements: &[SmsReplacement],
+) -> Result<String, String> {
+    let mut replaced = content.to_string();
+    for (index, replacement) in replacements.iter().enumerate() {
+        if replacement.pattern.is_empty() {
+            continue;
+        }
+        let regex = Regex::new(&replacement.pattern).map_err(|error| {
+            format!(
+                "第 {} 条短信隐私替换规则的正则表达式无效：{}",
+                index + 1,
+                error
+            )
+        })?;
+        replaced = regex
+            .replace_all(&replaced, replacement.replacement.as_str())
+            .into_owned();
+    }
+    Ok(replaced)
 }
 
 fn format_own_numbers_for_template(numbers: &[String]) -> String {
@@ -3001,6 +3080,56 @@ fn escape_json_string(s: &str) -> String {
 mod tests {
     use super::*;
     use crate::config::RuleMatcher;
+
+    #[test]
+    fn applies_sms_privacy_replacements_only_to_forwarded_content() {
+        let message = SmsMessage {
+            id: 1,
+            direction: "incoming".to_string(),
+            phone_number: "10690000".to_string(),
+            content: "账号：123456789012".to_string(),
+            timestamp: "2026-05-14T16:30:45Z".to_string(),
+            status: "received".to_string(),
+            pdu: None,
+            verification_code: None,
+        };
+        let context = NotificationTemplateContext::default();
+        let replacements = [SmsReplacement {
+            pattern: r"账号：(\d{4})\d{4}(\d{4})".to_string(),
+            replacement: "账号：$1****$2".to_string(),
+        }];
+        let replaced =
+            apply_sms_replacements(&message.content, &replacements).expect("valid regex");
+
+        assert_eq!(message.content, "账号：123456789012");
+        assert_eq!(replaced, "账号：1234****9012");
+        assert_eq!(
+            render_sms_template_with_content("{{短信内容}}", &message, &context, false, &replaced),
+            "账号：1234****9012"
+        );
+
+        let rendered_json = render_sms_template_with_content(
+            r#"{"text":"{{短信内容}}"}"#,
+            &message,
+            &context,
+            true,
+            &replaced,
+        );
+        let parsed: Value = serde_json::from_str(&rendered_json).expect("valid rendered JSON");
+        assert_eq!(parsed["text"], "账号：1234****9012");
+    }
+
+    #[test]
+    fn rejects_invalid_sms_privacy_regex() {
+        let result = apply_sms_replacements(
+            "sensitive",
+            &[SmsReplacement {
+                pattern: "(".to_string(),
+                replacement: "*".to_string(),
+            }],
+        );
+        assert!(result.is_err());
+    }
 
     #[test]
     fn quiet_schedule_matches_weekday_and_overnight_range() {

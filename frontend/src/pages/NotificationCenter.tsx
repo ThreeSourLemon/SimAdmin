@@ -432,6 +432,7 @@ export default function NotificationCenterPage() {
           onAddRule={handleAddRule}
           onDeleteRule={handleDeleteRule}
           onPatchRule={patchRule}
+          onPatchSmsReplacements={(sms_replacements) => patchConfig((prev) => ({ ...prev, sms_replacements }))}
           onSave={() => void handleSave()}
         />
       )}

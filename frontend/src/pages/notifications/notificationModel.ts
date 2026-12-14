@@ -251,7 +251,7 @@ export const TEMPLATE_VARIABLES: Record<NotificationEventType, TemplateVariable[
 }
 
 export function createDefaultConfig(): NotificationConfig {
-  return { version: 2, channels: [], rules: [], log_cleanup: { ...DEFAULT_LOG_CLEANUP } }
+  return { version: 2, channels: [], rules: [], sms_replacements: [], log_cleanup: { ...DEFAULT_LOG_CLEANUP } }
 }
 
 function normalizeRule(rule: NotificationRule): NotificationRule {
@@ -297,6 +297,7 @@ export function normalizeConfig(value?: NotificationConfig | null): Notification
     version: 2,
     channels: Array.isArray(value.channels) ? value.channels.map(normalizeChannel) : [],
     rules: Array.isArray(value.rules) ? value.rules.map(normalizeRule) : [],
+    sms_replacements: Array.isArray(value.sms_replacements) ? value.sms_replacements : [],
     log_cleanup: { ...DEFAULT_LOG_CLEANUP, ...(value.log_cleanup ?? {}) },
   }
 }

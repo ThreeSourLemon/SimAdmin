@@ -2,6 +2,7 @@
 //!
 //! 使用 JSON 文件存储用户配置，支持热更新
 
+use regex::Regex;
 use serde::{de::Error as DeError, Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -591,7 +592,15 @@ pub struct NotificationConfig {
     #[serde(default)]
     pub rules: Vec<NotificationRule>,
     #[serde(default)]
+    pub sms_replacements: Vec<SmsReplacement>,
+    #[serde(default)]
     pub log_cleanup: NotificationLogCleanupConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SmsReplacement {
+    pub pattern: String,
+    pub replacement: String,
 }
 
 #[derive(Deserialize)]
@@ -603,6 +612,8 @@ struct NotificationConfigV2 {
     #[serde(default)]
     rules: Vec<NotificationRule>,
     #[serde(default)]
+    sms_replacements: Vec<SmsReplacement>,
+    #[serde(default)]
     log_cleanup: NotificationLogCleanupConfig,
 }
 
@@ -612,7 +623,9 @@ impl<'de> Deserialize<'de> for NotificationConfig {
         D: Deserializer<'de>,
     {
         let value = Value::deserialize(deserializer)?;
-        let is_v2 = value.get("channels").is_some() || value.get("rules").is_some();
+        let is_v2 = value.get("channels").is_some()
+            || value.get("rules").is_some()
+            || value.get("sms_replacements").is_some();
         if is_v2 {
             let parsed: NotificationConfigV2 =
                 serde_json::from_value(value).map_err(D::Error::custom)?;
@@ -620,6 +633,7 @@ impl<'de> Deserialize<'de> for NotificationConfig {
                 version: 2,
                 channels: parsed.channels,
                 rules: parsed.rules,
+                sms_replacements: parsed.sms_replacements,
                 log_cleanup: parsed.log_cleanup,
             });
         }
@@ -926,6 +940,7 @@ impl Default for NotificationConfig {
             version: 2,
             channels: Vec::new(),
             rules: Vec::new(),
+            sms_replacements: Vec::new(),
             log_cleanup: NotificationLogCleanupConfig::default(),
         }
     }
@@ -987,6 +1002,7 @@ impl NotificationConfig {
             version: 2,
             channels,
             rules,
+            sms_replacements: Vec::new(),
             log_cleanup: NotificationLogCleanupConfig::default(),
         }
     }
@@ -1583,6 +1599,25 @@ mod tests {
     }
 
     #[test]
+    fn notification_config_loads_sms_replacements_and_defaults_them() {
+        let old_config: NotificationConfig =
+            serde_json::from_str(r#"{"version":2,"channels":[],"rules":[]}"#).unwrap();
+        assert!(old_config.sms_replacements.is_empty());
+
+        let config: NotificationConfig = serde_json::from_str(
+            r#"{"version":2,"sms_replacements":[{"pattern":"\\d{4}","replacement":"****"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            config.sms_replacements,
+            vec![SmsReplacement {
+                pattern: r"\d{4}".to_string(),
+                replacement: "****".to_string(),
+            }]
+        );
+    }
+
+    #[test]
     fn email_config_accepts_legacy_receiver_address() {
         let config: EmailConfig = serde_json::from_str(
             r#"{"smtp_host":"smtp.example.com","receiver_address":"admin@example.com"}"#,
@@ -2171,6 +2206,15 @@ impl ConfigManager {
 
     /// 更新通知配置
     pub fn set_notifications(&self, notifications: NotificationConfig) -> Result<(), String> {
+        for (index, replacement) in notifications.sms_replacements.iter().enumerate() {
+            Regex::new(&replacement.pattern).map_err(|error| {
+                format!(
+                    "第 {} 条短信隐私替换规则的正则表达式无效：{}",
+                    index + 1,
+                    error
+                )
+            })?;
+        }
         {
             let mut config = self.config.write().unwrap();
             config.webhook = notifications.first_webhook_config().unwrap_or_default();

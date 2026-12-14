@@ -780,7 +780,13 @@ export interface NotificationConfig {
   version: number
   channels: NotificationChannelInstance[]
   rules: NotificationRule[]
+  sms_replacements: SmsReplacement[]
   log_cleanup: NotificationLogCleanupConfig
+}
+
+export interface SmsReplacement {
+  pattern: string
+  replacement: string
 }
 
 export interface NotificationRateLimitConfig {
